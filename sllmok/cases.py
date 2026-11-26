@@ -316,6 +316,30 @@ def responses_input_wrong_type(session: Session, ctx: dict) -> Tuple[Optional[bo
 # --------------------------------------------------------------------------
 # negative cases: routing / transport resilience
 # --------------------------------------------------------------------------
+@case("mixed_load", kind="negative", desc="concurrent load with malformed requests mixed in")
+def mixed_load(session: Session, ctx: dict) -> Tuple[Optional[bool], str]:
+    from .load import run_mixed
+    report = run_mixed(
+        session.base_url, session.protocol, session.model, session.protocol.api_key,
+        requests_total=ctx.get("load_requests", 48),
+        concurrency=ctx.get("load_concurrency", 8),
+        bad_ratio=ctx.get("bad_ratio", 0.25),
+        max_tokens=32, timeout=ctx.get("timeout", 120.0))
+    ctx["_last_metrics"] = report
+    session.requests += report["good_requests"] + report["total"]
+    if report["error_5xx"] or report["transport_errors"]:
+        return False, report["detail"]
+    if not report["healthy_after"]:
+        return False, "service unhealthy after the burst: " + report["detail"]
+    if report["ok_2xx"] < report["good_requests"]:
+        return False, "healthy requests lost under load: " + report["detail"]
+    limit = ctx.get("max_slowdown") or 0
+    if limit and report["slowdown"] > limit:
+        return False, "p95 slowdown x%.2f > limit x%.2f: %s" % (
+            report["slowdown"], limit, report["detail"])
+    return True, report["detail"]
+
+
 @case("unknown_endpoint", kind="negative", desc="unknown path must 404, not 5xx")
 def unknown_endpoint(session: Session, ctx: dict) -> Tuple[Optional[bool], str]:
     status, body, _ = session.raw({"model": session.model}, path="/v1/sllmok-does-not-exist")

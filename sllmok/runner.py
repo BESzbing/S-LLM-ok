@@ -27,11 +27,14 @@ def _make_sandbox() -> str:
 
 def run(base_url: str, model: str, protocols: List[str], cases: List[str],
         api_key: str = "", timeout: float = 120.0, max_tokens: int = 512,
-        verbose: bool = False, max_model_len: int = 0) -> dict:
+        verbose: bool = False, max_model_len: int = 0, load_requests: int = 48,
+        load_concurrency: int = 8, bad_ratio: float = 0.25, max_slowdown: float = 0.0) -> dict:
     sandbox = _make_sandbox()
     toolbox = ToolBox(sandbox)
     ctx = {"sandbox": sandbox, "max_tokens": max_tokens,
-           "max_model_len": max_model_len, "long_timeout": max(timeout, 300.0)}
+           "max_model_len": max_model_len, "long_timeout": max(timeout, 300.0),
+           "load_requests": load_requests, "load_concurrency": load_concurrency,
+           "bad_ratio": bad_ratio, "max_slowdown": max_slowdown, "timeout": timeout}
     started = time.time()
     results: List[dict] = []
 
@@ -62,6 +65,9 @@ def run(base_url: str, model: str, protocols: List[str], cases: List[str],
             except Exception as e:  # noqa: BLE001 - report, never crash the sweep
                 rec.update(status="ERROR", detail="%s: %s" % (type(e).__name__, str(e)[:200]))
             rec["latency_ms"] = int((time.time() - t0) * 1000)
+            metrics = ctx.pop("_last_metrics", None)
+            if metrics:
+                rec["metrics"] = metrics
             results.append(rec)
 
     summary = {"pass": 0, "fail": 0, "skip": 0, "error": 0}

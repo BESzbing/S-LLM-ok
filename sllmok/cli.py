@@ -64,6 +64,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="all | positive | negative | comma separated case names")
     p.add_argument("--timeout", type=float, default=120.0, help="per-request timeout seconds")
     p.add_argument("--max-tokens", type=int, default=512, help="max tokens per completion")
+    p.add_argument("--load-requests", type=int, default=48,
+                   help="mixed_load: total requests per protocol (default 48)")
+    p.add_argument("--load-concurrency", type=int, default=8,
+                   help="mixed_load: in-flight requests (default 8)")
+    p.add_argument("--bad-ratio", type=float, default=0.25,
+                   help="mixed_load: share of malformed requests (default 0.25)")
+    p.add_argument("--max-slowdown", type=float, default=0.0,
+                   help="mixed_load: fail if p95 slows down more than this factor (0 = report only)")
     p.add_argument("--json-out", default="", help="write the full report to this path")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--list", action="store_true", help="list protocols and cases, then exit")
@@ -103,7 +111,9 @@ def main(argv=None) -> int:
 
     report = run(args.url, model, protocols, cases, api_key=api_key,
                  timeout=args.timeout, max_tokens=args.max_tokens, verbose=args.verbose,
-                 max_model_len=ctx_len)
+                 max_model_len=ctx_len, load_requests=args.load_requests,
+                 load_concurrency=args.load_concurrency, bad_ratio=args.bad_ratio,
+                 max_slowdown=args.max_slowdown)
     print_table(report)
 
     if args.json_out:

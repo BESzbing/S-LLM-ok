@@ -69,8 +69,20 @@ summary: 15 pass, 0 fail, 0 skip, 0 error
 | `unicode_payload` | 中文 + emoji + RTL | 200，不能 5xx |
 | `special_chars` | 引号/换行/`</script>`/`<|im_end|>` | 200 或 4xx，不能 5xx |
 | `stream_abort_recovery` | 流到一半客户端断开 | 服务仍健康，下一条请求正常 |
+| `mixed_load` | **并发混合负载**：正常请求里掺 25% 畸形请求，再回打一条健康请求 | 0 个 5xx、0 次断连、健康流量不丢、服务仍可用 |
 
-共 **5 正向 + 21 负向 = 26 条用例**，三种协议最多 78 次判定。
+共 **5 正向 + 22 负向 = 27 条用例**，三种协议最多 81 次判定。
+
+`mixed_load` 参数（默认 48 请求 / 8 并发 / 25% 畸形）：
+
+```bash
+sllmok --url ... --cases mixed_load \
+  --load-requests 128 --load-concurrency 32 --bad-ratio 0.3
+```
+
+报告里会给 `baseline_p95_ms`（纯健康流量）、`mixed_p95_ms`、`slowdown`、`rps`、
+`status_codes`（畸形请求各返回什么）、`healthy_after`。加 `--max-slowdown 2` 可把
+"健康流量 p95 劣化超过 2 倍" 判成 FAIL。
 ## 安装与运行
 
 ```bash
