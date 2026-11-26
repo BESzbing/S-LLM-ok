@@ -1,0 +1,115 @@
+# S-LLM-ok
+
+**协议一致性 + 能力自检工具**：给一个已经跑起来的大模型服务（vLLM / SGLang / MindIE / 网关），
+验证它在三种 OpenAI / Anthropic 风格协议下是否真的可用，覆盖普通对话、多轮对话、工具调用、流式输出。
+
+- 零依赖：只用 Python 标准库（>=3.9），不联网也能跑
+- 工具调用不查天气：用**本机目录**做工具（`list_dir` / `read_file`），完全离线
+- 输出人读表格 + JSON 报告，退出码可直接接 CI
+
+```
++-----------+---------------+--------+----------+-------+-----------------------------+
+| PROTOCOL  | CASE          | RESULT |  LATENCY |   REQ | DETAIL                      |
++-----------+---------------+--------+----------+-------+-----------------------------+
+| chat      | basic         | PASS   |     820ms |     1 | text='PONG'                 |
+| chat      | tool_call     | PASS   |    1320ms |     2 | tool round-trip ok (1 call) |
+| responses | basic         | PASS   |     910ms |     1 | text='PONG'                 |
+| messages  | stream        | PASS   |    1100ms |     1 | 42 events, TTFT=180ms       |
++-----------+---------------+--------+----------+-------+-----------------------------+
+summary: 15 pass, 0 fail, 0 skip, 0 error
+```
+
+## 三种协议
+
+| protocol | endpoint | 鉴权头 | 备注 |
+|---|---|---|---|
+| `chat` | `POST /v1/chat/completions` | `Authorization: Bearer` | OpenAI Chat Completions，最通用 |
+| `responses` | `POST /v1/responses` | `Authorization: Bearer` | OpenAI Responses API（`input` / `output` / `function_call`） |
+| `messages` | `POST /v1/messages` | `x-api-key` + `anthropic-version` | Anthropic Messages（`content blocks` / `tool_use`） |
+
+服务没实现某个协议时（404/405/501），该协议的用例会标为 **SKIP**，不算失败。
+
+## 用例
+
+| case | 验证什么 | 失败通常意味着 |
+|---|---|---|
+| `basic` | 单轮问答："只回答 PONG" | 服务不可用 / 模型答非所问 |
+| `system_prompt` | system 指令是否生效（Responses 走 `instructions`，Messages 走顶层 `system`） | 协议适配层丢 system |
+| `multi_turn` | 第一轮给代号，第二轮追问；历史是否传递 | 多轮拼接错误 / 服务无状态 |
+| `tool_call` | 让模型调用 `list_dir` → 本地执行 → 把结果回灌 → 要求说出 `.log` 文件名 | 没开 tool parser / 工具结果回传格式错 |
+| `stream` | SSE 是否真的分块、能否拼回文本、TTFT | 假流式（一次性返回） |
+
+## 安装与运行
+
+```bash
+# 方式一：源码直接用（无依赖）
+git clone https://github.com/BESzbing/S-LLM-ok.git
+cd S-LLM-ok
+PYTHONPATH=. python3 -m sllmok --url http://127.0.0.1:8000
+
+# 方式二：装成命令
+pip install -e .
+sllmok --url http://127.0.0.1:8000 --json-out report.json
+```
+
+常用参数：
+
+```bash
+sllmok --url http://10.0.0.5:8000 \
+       --api-key sk-xxx \
+       --model DeepSeek-V4.1-Flash \
+       --protocols chat,responses,messages \
+       --cases basic,multi_turn,tool_call \
+       --timeout 240 --max-tokens 1024 \
+       --json-out report.json --verbose
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--url` | 必填 | 服务 base url |
+| `--api-key` | 空 | Bearer / x-api-key（也可用 `SLLMOK_API_KEY`） |
+| `--model` | 自动探测 | 从 `/v1/models` 取第一个 |
+| `--protocols` | `chat,responses,messages` | 逗号分隔 |
+| `--cases` | 全部 5 个 | 逗号分隔 |
+| `--timeout` | 120 | 单请求超时（秒） |
+| `--max-tokens` | 512 | 每条请求的输出上限；思考型模型建议 1024+ |
+| `--json-out` | 空 | 报告路径 |
+| `--list` | — | 列出协议与用例 |
+
+退出码：`0` 全部通过（SKIP 不算失败）；`1` 有 FAIL/ERROR；`2` 参数错误。
+
+## 离线自测（不需要 GPU）
+
+```bash
+python3 mock_server.py --port 18099 &
+PYTHONPATH=. python3 -m sllmok --url http://127.0.0.1:18099
+# 15 pass, 0 fail
+```
+
+`mock_server.py` 同时是三种协议的**参考实现**：想知道某个请求/响应长什么样，直接看它。
+
+## 和 AISBench 的关系
+
+- 本工具回答"**服务能不能用、协议对不对、工具调用通不通**"——是压测前的前置检查
+- AISBench 回答"**服务有多快、容量多大、长上下文/agent 扛不扛得住**"——是性能评测
+- 已打进 `aisbench-eval` 镜像：`--scenario protocol` 会先跑这套自检，结果落 `/results/protocol/`
+
+## JSON 报告
+
+```json
+{
+  "tool": "sllmok",
+  "url": "http://127.0.0.1:8000",
+  "model": "DeepSeek-V4.1-Flash",
+  "duration_s": 42.1,
+  "summary": {"pass": 13, "fail": 1, "skip": 1, "error": 0},
+  "results": [
+    {"protocol": "chat", "case": "tool_call", "status": "PASS",
+     "latency_ms": 1320, "requests": 2, "detail": "tool round-trip ok (1 call(s))"}
+  ]
+}
+```
+
+## License
+
+MIT
