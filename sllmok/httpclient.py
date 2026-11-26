@@ -42,6 +42,27 @@ def request_json(url: str, payload: Optional[dict], headers: Dict[str, str] = No
         raise HTTPError(resp.status, raw, url)
 
 
+def request_raw(url: str, payload, headers: Dict[str, str] = None,
+                timeout: float = 60.0, method: str = "POST",
+                body: Optional[bytes] = None) -> Tuple[int, str, Dict[str, str]]:
+    """Like request_json but never raises on HTTP status: returns (status, text, headers)."""
+    data = body
+    hdrs = dict(headers or {})
+    if data is None and payload is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        return resp.status, resp.read().decode("utf-8", "replace"), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace"), dict(e.headers)
+    except socket.timeout:
+        return 0, "timeout after %.0fs" % timeout, {}
+    except urllib.error.URLError as e:
+        return 0, "connection error: %s" % e, {}
+
+
 def request_text(url: str, headers: Dict[str, str] = None, timeout: float = 30.0) -> str:
     resp = _open(url, None, headers or {}, timeout)
     return resp.read().decode("utf-8", "replace")

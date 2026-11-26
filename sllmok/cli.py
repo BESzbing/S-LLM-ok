@@ -2,17 +2,17 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 from . import __version__
-from .cases import ALL_CASES
+from .cases import ALL_CASES, CASES
 from .httpclient import HTTPError, request_json
 from .protocols import PROTOCOLS
 from .runner import dump, print_table, run
 
 
-def _detect_model(base_url: str, api_key: str, timeout: float) -> str:
+def _detect(base_url: str, api_key: str, timeout: float):
+    """Return (model_id, max_model_len)."""
     last = None
     for pname in ("chat", "messages"):
         proto = PROTOCOLS[pname](api_key=api_key)
@@ -20,7 +20,9 @@ def _detect_model(base_url: str, api_key: str, timeout: float) -> str:
             obj = request_json(base_url.rstrip("/") + "/v1/models", None, proto.headers(), timeout)
             data = obj.get("data") or []
             if data:
-                return data[0].get("id") or ""
+                m = data[0]
+                return (m.get("id") or "",
+                        int(m.get("max_model_len") or m.get("context_length") or 0))
         except HTTPError as e:
             last = e
     if last:
@@ -28,17 +30,38 @@ def _detect_model(base_url: str, api_key: str, timeout: float) -> str:
     raise SystemExit("no model returned by /v1/models; pass --model explicitly")
 
 
+def resolve_cases(expr: str):
+    out = []
+    for token in [x.strip() for x in expr.split(",") if x.strip()]:
+        if token == "all":
+            out.extend(ALL_CASES)
+        elif token == "positive":
+            out.extend([n for n, m in CASES.items() if m["kind"] == "positive"])
+        elif token == "negative":
+            out.extend([n for n, m in CASES.items() if m["kind"] == "negative"])
+        elif token in CASES:
+            out.append(token)
+        else:
+            raise SystemExit("error: unknown case %r (use --list)" % token)
+    seen, uniq = set(), []
+    for n in out:
+        if n not in seen:
+            seen.add(n)
+            uniq.append(n)
+    return uniq
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sllmok",
-        description="Protocol conformance + capability checks for OpenAI/Anthropic style LLM services.")
-    p.add_argument("--url", required=False, help="base url, e.g. http://127.0.0.1:8000")
+        description="Protocol conformance + capability/error-handling checks for LLM services.")
+    p.add_argument("--url", help="base url, e.g. http://127.0.0.1:8000")
     p.add_argument("--api-key", default="", help="bearer token / x-api-key (or SLLMOK_API_KEY)")
     p.add_argument("--model", default="", help="served model name (auto-detected from /v1/models)")
     p.add_argument("--protocols", default="chat,responses,messages",
                    help="comma separated: chat,responses,messages")
-    p.add_argument("--cases", default=",".join(ALL_CASES),
-                   help="comma separated: %s" % ",".join(ALL_CASES))
+    p.add_argument("--cases", default="all",
+                   help="all | positive | negative | comma separated case names")
     p.add_argument("--timeout", type=float, default=120.0, help="per-request timeout seconds")
     p.add_argument("--max-tokens", type=int, default=512, help="max tokens per completion")
     p.add_argument("--json-out", default="", help="write the full report to this path")
@@ -52,7 +75,10 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.list:
         print("protocols: " + ", ".join(PROTOCOLS))
-        print("cases:     " + ", ".join(ALL_CASES))
+        print("cases (%d):" % len(ALL_CASES))
+        for name in ALL_CASES:
+            m = CASES[name]
+            print("  %-24s %-8s %s" % (name, m["kind"], m["desc"]))
         return 0
     if not args.url:
         print("error: --url is required (or use --list)", file=sys.stderr)
@@ -60,21 +86,24 @@ def main(argv=None) -> int:
 
     api_key = args.api_key or ""
     protocols = [x.strip() for x in args.protocols.split(",") if x.strip()]
-    cases = [x.strip() for x in args.cases.split(",") if x.strip()]
     for name in protocols:
         if name not in PROTOCOLS:
             print("error: unknown protocol %r" % name, file=sys.stderr)
             return 2
-    for name in cases:
-        if name not in ALL_CASES:
-            print("error: unknown case %r" % name, file=sys.stderr)
-            return 2
+    cases = resolve_cases(args.cases)
 
-    model = args.model or _detect_model(args.url, api_key, args.timeout)
-    print("target: %s  model=%s  protocols=%s" % (args.url, model, ",".join(protocols)))
+    model, ctx_len = (args.model, 0) if args.model else _detect(args.url, api_key, args.timeout)
+    if args.model and not ctx_len:
+        try:
+            ctx_len = _detect(args.url, api_key, args.timeout)[1]
+        except SystemExit:
+            ctx_len = 0
+    print("target: %s  model=%s  ctx=%s  protocols=%s  cases=%d" % (
+        args.url, model, ctx_len or "?", ",".join(protocols), len(cases)))
 
     report = run(args.url, model, protocols, cases, api_key=api_key,
-                 timeout=args.timeout, max_tokens=args.max_tokens, verbose=args.verbose)
+                 timeout=args.timeout, max_tokens=args.max_tokens, verbose=args.verbose,
+                 max_model_len=ctx_len)
     print_table(report)
 
     if args.json_out:

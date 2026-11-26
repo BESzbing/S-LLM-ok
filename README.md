@@ -31,14 +31,46 @@ summary: 15 pass, 0 fail, 0 skip, 0 error
 
 ## 用例
 
+### 正向用例（5）
+
 | case | 验证什么 | 失败通常意味着 |
 |---|---|---|
 | `basic` | 单轮问答："只回答 PONG" | 服务不可用 / 模型答非所问 |
-| `system_prompt` | system 指令是否生效（Responses 走 `instructions`，Messages 走顶层 `system`） | 协议适配层丢 system |
-| `multi_turn` | 第一轮给代号，第二轮追问；历史是否传递 | 多轮拼接错误 / 服务无状态 |
-| `tool_call` | 让模型调用 `list_dir` → 本地执行 → 把结果回灌 → 要求说出 `.log` 文件名 | 没开 tool parser / 工具结果回传格式错 |
-| `stream` | SSE 是否真的分块、能否拼回文本、TTFT | 假流式（一次性返回） |
+| `system_prompt` | system 是否生效（Responses 走 `instructions`，Messages 走顶层 `system`） | 适配层丢 system |
+| `multi_turn` | 第一轮给代号，第二轮追问 | 多轮拼接错误 / 服务无状态 |
+| `tool_call` | 模型调 `list_dir` → 本地执行 → 结果回灌 → 说出 `.log` 文件名 | 没开 tool parser / 回传格式错 |
+| `stream` | SSE 真的分块、能拼回文本、有 TTFT | 假流式（一次性返回） |
 
+### 负向用例（21）：错误处理
+
+> 判定规则：**4xx + JSON 错误体 = PASS**（优雅拒绝）；**5xx 或连接被断开 = FAIL**；
+> 2xx 表示服务不校验该字段，记 **SKIP** 并说明（不算失败）。
+
+| case | 验证什么 | 服务应该 |
+|---|---|---|
+| `bad_model` | 不存在的模型名 | 400/404，不能 5xx、不能静默接受 |
+| `bad_api_key` | 错误凭证 | 401/403（未开鉴权 → SKIP） |
+| `malformed_json` | 坏 JSON | 400，且返回 JSON 错误体而不是 HTML/堆栈 |
+| `empty_body` | 空 body | 400 |
+| `invalid_utf8` | 非 UTF-8 字节 | 400，不能 500 |
+| `wrong_content_type` | JSON 配 `text/plain` | 415/400，或宽容接受 |
+| `empty_messages` | 空消息数组 | 400 |
+| `missing_required_field` | 缺 messages/input/max_tokens | 400 |
+| `bad_role` | `role: wizard` | 400 |
+| `negative_max_tokens` | `max_tokens: -5` | 400 |
+| `huge_max_tokens` | `max_tokens: 100000` | 截断或 400，不能 5xx |
+| `oversize_input` | 远超上下文窗口的 prompt | 400/413，不能 OOM/断连 |
+| `bad_tools_schema` | `parameters` 不是对象 | 400 |
+| `unknown_tool_result` | 回灌一个从未下发过的 tool id | 400（宽容接受 → SKIP） |
+| `missing_anthropic_version` | Messages 少 `anthropic-version` | 400（无强制 → SKIP） |
+| `responses_input_wrong_type` | `input: 12345` | 400 |
+| `unknown_endpoint` | 随机路径 | 404，不能 5xx |
+| `wrong_method` | GET 打 POST 接口 | 404/405 |
+| `unicode_payload` | 中文 + emoji + RTL | 200，不能 5xx |
+| `special_chars` | 引号/换行/`</script>`/`<|im_end|>` | 200 或 4xx，不能 5xx |
+| `stream_abort_recovery` | 流到一半客户端断开 | 服务仍健康，下一条请求正常 |
+
+共 **5 正向 + 21 负向 = 26 条用例**，三种协议最多 78 次判定。
 ## 安装与运行
 
 ```bash

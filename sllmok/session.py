@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from typing import List, Optional, Tuple
 
-from .httpclient import HTTPError, iter_sse, request_json
+from .httpclient import HTTPError, iter_sse, request_json, request_raw
 from .protocols import Protocol, ToolCall
 from .tools import ToolBox
 
@@ -56,6 +56,30 @@ class Session:
                     self.last_ttft_ms = (time.time() - start) * 1000.0
                 pieces.append(delta)
         return "".join(pieces), events
+
+    # --- raw / negative-test helpers --------------------------------------
+    def raw(self, payload=None, path: Optional[str] = None, headers: Optional[dict] = None,
+            timeout: Optional[float] = None, method: str = "POST",
+            body: Optional[bytes] = None):
+        self.requests += 1
+        return request_raw(self.url(path or self.protocol.path), payload,
+                           headers if headers is not None else self.protocol.headers(),
+                           timeout or self.timeout, method=method, body=body)
+
+    def abort_stream(self, payload: dict) -> int:
+        """Open a stream, read the first event, then drop the connection."""
+        from .httpclient import _open
+        self.requests += 1
+        resp = _open(self.url(self.protocol.path), payload, self.protocol.headers(), self.timeout)
+        seen = 0
+        try:
+            for _line in resp:
+                seen += 1
+                if seen >= 2:
+                    break
+        finally:
+            resp.close()
+        return seen
 
     def run_tools(self, calls: List[ToolCall]) -> List[str]:
         results = []

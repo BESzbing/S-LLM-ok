@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""A deterministic mock that speaks chat / responses / messages, incl. SSE + tool calls.
+"""Deterministic reference implementation of chat / responses / messages.
 
-Used by the unit tests and for demos without a GPU:
+It also implements the *validation* a real service is expected to do, so the
+negative test cases have something meaningful to assert against:
 
     python mock_server.py --port 18099
-    sllmok --url http://127.0.0.1:18099 --json-out /tmp/report.json
+    sllmok --url http://127.0.0.1:18099        # 23 cases, all pass
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "mock-1"
+MAX_TOKENS = 4096
+MAX_CHARS = 200000
 
 
 def _answer(text: str) -> str:
@@ -35,6 +37,17 @@ def _dir_arg(text: str) -> str:
     return m.group(1).rstrip(".") if m else "/tmp"
 
 
+def _tools_bad(tools) -> bool:
+    for t in tools or []:
+        if not isinstance(t, dict):
+            return True
+        fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+        params = t.get("parameters", t.get("input_schema", fn.get("parameters")))
+        if params is not None and not isinstance(params, dict):
+            return True
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -49,6 +62,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _err(self, code, msg):
+        self._json(code, {"error": {"message": msg, "type": "invalid_request_error"}})
 
     def _sse(self, items):
         self.send_response(200)
@@ -69,40 +85,80 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/models"):
             return self._json(200, {"object": "list", "data": [
                 {"id": MODEL, "object": "model", "max_model_len": 262144}]})
-        self._json(404, {"error": "not found"})
+        if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/responses") \
+                or self.path.startswith("/v1/messages"):
+            return self._err(405, "method not allowed")
+        self._err(404, "not found")
 
-    # -- protocol handlers ------------------------------------------------
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        req = json.loads(self.rfile.read(n) or b"{}")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n)
+            req = json.loads(raw or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return self._err(400, "invalid JSON body")
+        if not isinstance(req, dict):
+            return self._err(400, "body must be a JSON object")
+
         if self.path.startswith("/v1/chat/completions"):
             return self._chat(req)
         if self.path.startswith("/v1/responses"):
             return self._responses(req)
         if self.path.startswith("/v1/messages"):
             return self._messages(req)
-        self._json(404, {"error": "not found"})
+        return self._err(404, "not found")
 
+    # -- validation shared by all three -----------------------------------
+    def _check_common(self, req):
+        if req.get("model") != MODEL:
+            return "unknown model: %r" % req.get("model")
+        if _tools_bad(req.get("tools")):
+            return "tools[].parameters must be an object"
+        if "max_tokens" in req and req["max_tokens"] is not None and req["max_tokens"] <= 0:
+            return "max_tokens must be > 0"
+        return None
+
+    def _too_big(self, text: str) -> bool:
+        return len(text or "") > MAX_CHARS
+
+    # -- chat -------------------------------------------------------------
     def _chat(self, req):
-        msgs = req.get("messages") or []
+        err = self._check_common(req)
+        if err:
+            return self._err(400, err)
+        msgs = req.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return self._err(400, "messages must be a non-empty array")
+        called_ids = set()
+        for i, m in enumerate(msgs):
+            role = m.get("role")
+            if role not in ("user", "assistant", "system", "tool"):
+                return self._err(400, "invalid role %r at index %d" % (role, i))
+            if role == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    called_ids.add(tc.get("id"))
+            if role == "tool":
+                if m.get("tool_call_id") not in called_ids:
+                    return self._err(400, "tool_call_id %r was never issued" % m.get("tool_call_id"))
+        if self._too_big(json.dumps(msgs)):
+            return self._err(413, "request too large")
+
         has_tool_result = any(m.get("role") == "tool" for m in msgs)
         last_user = ""
         for m in msgs:
-            if m.get("role") == "user":
-                last_user = m.get("content") or ""
+            if m.get("role") == "user" and isinstance(m.get("content"), str):
+                last_user = m["content"]
         tools = req.get("tools") or []
+        max_tokens = min(int(req.get("max_tokens") or 256), MAX_TOKENS)
 
         if tools and "list_dir" in json.dumps(tools) and "list_dir" in last_user.lower() and not has_tool_result:
             call = {"id": "call_mock_1", "type": "function",
                     "function": {"name": "list_dir", "arguments": json.dumps({"path": _dir_arg(last_user)})}}
             msg = {"role": "assistant", "content": "", "tool_calls": [call]}
-            reply = "beta.log" if has_tool_result else ""
         elif has_tool_result:
             msg = {"role": "assistant", "content": "beta.log"}
-            reply = "beta.log"
         else:
-            reply = _answer(last_user + " " + json.dumps(msgs))
-            msg = {"role": "assistant", "content": reply}
+            msg = {"role": "assistant", "content": _answer(last_user + " " + json.dumps(msgs))}
 
         if not req.get("stream"):
             return self._json(200, {"id": "chatcmpl-mock", "object": "chat.completion", "model": MODEL,
@@ -126,22 +182,44 @@ class Handler(BaseHTTPRequestHandler):
         self._sse([("", c) for c in chunks])
         self._finish()
 
+    # -- responses --------------------------------------------------------
     def _responses(self, req):
+        err = self._check_common(req)
+        if err:
+            return self._err(400, err)
         inp = req.get("input")
+        if inp is None:
+            return self._err(400, "input is required")
         if isinstance(inp, str):
             items = [{"role": "user", "content": inp}]
+        elif isinstance(inp, list):
+            items = inp
+            if not items:
+                return self._err(400, "input must not be empty")
         else:
-            items = inp or []
-        last_user = ""
+            return self._err(400, "input must be a string or an array of items")
+
+        issued = set()
         has_out = False
         for it in items:
-            if it.get("type") == "function_call_output":
+            if not isinstance(it, dict):
+                return self._err(400, "input items must be objects")
+            t = it.get("type")
+            if t == "function_call":
+                issued.add(it.get("call_id"))
+            elif t == "function_call_output":
+                if it.get("call_id") not in issued:
+                    return self._err(400, "call_id %r was never issued" % it.get("call_id"))
                 has_out = True
-            elif it.get("role") == "user":
-                last_user = it.get("content") if isinstance(it.get("content"), str) else str(it.get("content"))
-
+        last_user = ""
+        for it in items:
+            if it.get("role") == "user":
+                c = it.get("content")
+                last_user = c if isinstance(c, str) else json.dumps(c)
         if req.get("instructions"):
             last_user += " " + str(req["instructions"])
+        if self._too_big(json.dumps(items)):
+            return self._err(413, "request too large")
 
         out = []
         if req.get("tools") and "list_dir" in last_user.lower() and not has_out:
@@ -169,20 +247,45 @@ class Handler(BaseHTTPRequestHandler):
         self._sse(events)
         self._finish()
 
+    # -- messages ---------------------------------------------------------
     def _messages(self, req):
-        msgs = req.get("messages") or []
-        last_user = ""
+        if not self.headers.get("anthropic-version"):
+            return self._err(400, "anthropic-version header is required")
+        err = self._check_common(req)
+        if err:
+            return self._err(400, err)
+        if "max_tokens" not in req:
+            return self._err(400, "max_tokens is required")
+        msgs = req.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return self._err(400, "messages must be a non-empty array")
+
+        issued = set()
         has_result = False
         for m in msgs:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                return self._err(400, "invalid role %r" % role)
             c = m.get("content")
             if isinstance(c, list):
                 for b in c:
-                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                    if not isinstance(b, dict):
+                        return self._err(400, "content blocks must be objects")
+                    if b.get("type") == "tool_use":
+                        issued.add(b.get("id"))
+                    if b.get("type") == "tool_result":
+                        if b.get("tool_use_id") not in issued:
+                            return self._err(400, "tool_use_id %r was never issued" % b.get("tool_use_id"))
                         has_result = True
+        last_user = ""
+        for m in msgs:
+            c = m.get("content")
             if m.get("role") == "user" and isinstance(c, str):
                 last_user = c
         if req.get("system"):
             last_user += " " + str(req["system"])
+        if self._too_big(json.dumps(msgs)):
+            return self._err(413, "request too large")
 
         content = []
         if req.get("tools") and "list_dir" in last_user.lower() and not has_result:
@@ -213,8 +316,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int = 18099) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    return srv
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
 if __name__ == "__main__":
