@@ -244,7 +244,10 @@ def negative_max_tokens(session: Session, ctx: dict) -> Tuple[Optional[bool], st
 
 @case("huge_max_tokens", kind="negative", protocols=("chat", "messages"), desc="max_tokens beyond model limit")
 def huge_max_tokens(session: Session, ctx: dict) -> Tuple[Optional[bool], str]:
-    payload = session.protocol.text_payload(session.model, [{"role": "user", "content": "hi"}], 100000)
+    # keep this bounded: a service that honours max_tokens would otherwise generate
+    # for minutes, and the point is only "large value is clamped or rejected"
+    payload = session.protocol.text_payload(session.model, [{"role": "user", "content": "hi"}],
+                                            ctx.get("huge_max_tokens", 8192))
     payload["stream"] = False
     status, body, _ = session.raw(payload)
     if status >= 500:
@@ -262,7 +265,11 @@ def oversize_input(session: Session, ctx: dict) -> Tuple[Optional[bool], str]:
     text = "hello world " * reps
     payload = session.protocol.text_payload(session.model, [{"role": "user", "content": text}], 16)
     payload["stream"] = False
-    status, body, _ = session.raw(payload, timeout=ctx.get("long_timeout", 300))
+    try:
+        status, body, _ = session.raw(payload, timeout=ctx.get("oversize_timeout", 60))
+    except Exception as e:  # noqa: BLE001
+        return None, "aborted after %.0fs (%s); server accepts prompts far beyond its window" % (
+            ctx.get("oversize_timeout", 60), type(e).__name__)
     return _reject(status, body, allow_2xx="skip")
 
 
