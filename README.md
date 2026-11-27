@@ -114,9 +114,13 @@ sllmok --url http://10.0.0.5:8000 \
 | `--api-key` | 空 | Bearer / x-api-key（也可用 `SLLMOK_API_KEY`） |
 | `--model` | 自动探测 | 从 `/v1/models` 取第一个 |
 | `--protocols` | `chat,responses,messages` | 逗号分隔 |
-| `--cases` | 全部 5 个 | 逗号分隔 |
+| `--cases` | `all` | `all` / `positive` / `negative` / 逗号分隔的名字 |
 | `--timeout` | 120 | 单请求超时（秒） |
 | `--max-tokens` | 512 | 每条请求的输出上限；思考型模型建议 1024+ |
+| `--load-requests` | 48 | mixed_load 每次协议的请求总数 |
+| `--load-concurrency` | 8 | mixed_load 并发数 |
+| `--bad-ratio` | 0.25 | mixed_load 畸形请求占比 |
+| `--max-slowdown` | 0 | >0 时，健康流量 p95 劣化超过该倍数判 FAIL |
 | `--json-out` | 空 | 报告路径 |
 | `--list` | — | 列出协议与用例 |
 
